@@ -1,0 +1,25 @@
+{
+  "countries": {
+    "PT": {"name": "Portugal",    "port": 8101},
+    "ES": {"name": "Spain",       "port": 8102},
+    "FR": {"name": "France",      "port": 8103},
+    "BE": {"name": "Belgium",     "port": 8104},
+    "NL": {"name": "Netherlands", "port": 8105},
+    "LU": {"name": "Luxembourg",  "port": 8106},
+    "DE": {"name": "Germany",     "port": 8107},
+    "CH": {"name": "Switzerland", "port": 8108},
+    "AT": {"name": "Austria",     "port": 8109},
+    "IT": {"name": "Italy",       "port": 8110}
+  },
+  "borders": [
+    ["PT", "ES"],
+    ["ES", "FR"],
+    ["FR", "BE"], ["FR", "LU"], ["FR", "DE"], ["FR", "CH"], ["FR", "IT"],
+    ["BE", "NL"], ["BE", "LU"], ["BE", "DE"],
+    ["NL", "DE"],
+    ["LU", "DE"],
+    ["DE", "CH"], ["DE", "AT"],
+    ["CH", "AT"], ["CH", "IT"],
+    ["AT", "IT"]
+  ]
+}
