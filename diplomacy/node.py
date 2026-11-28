@@ -1,0 +1,211 @@
+"""
+Connection model, for each neighbour N:
+
+    self    ==  outgoing ==>    N    used by self ONLY to send to N
+    self    <== incoming ==     N    used by self ONLY to receive from N
+
+Every border is backed by two TCP connections - one per direction
+Each node dials all its neighbours (similar to lab3)
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Coroutine
+
+from diplomacy import Settings
+from diplomacy.log import logger, setup_logging
+from diplomacy.messages import Hello, Message
+from diplomacy.model import Topology
+from diplomacy.remote import Address
+from diplomacy.remote.presentation import deserialize, serialize
+from diplomacy.remote.tcp import Client, Connection, Server
+
+CONNECT_TIMEOUT = 2.0          # seconds to wait for a single connection attempt
+RECONNECT_INITIAL_DELAY = 0.5  # first back-off delay when a neighbour is unreachable
+RECONNECT_MAX_DELAY = 5.0      # back-off cap
+
+
+class CountryNode:
+    def __init__(self, country_id: str, topology: Topology, host: str = "127.0.0.1"):
+        self.topology = topology
+        self.country = topology.country(country_id)
+        self.neighbours = topology.neighbours(country_id)
+        self.log = logger.getChild(country_id)
+
+        # Local view of the world ie neighbours that greeted us
+        self.relations: set[str] = set()
+
+        self.server = Server(self.country.port, callback=self.__on_server_event, host=host)
+        self.__outgoing: dict[str, Client] = {}               # neighbour -> link we send on
+        self.__incoming: dict[Connection, str | None] = {}    # link we receive on -> neighbour (once known)
+        self.__tasks: set[asyncio.Task] = set()
+        self.__stop_requested = asyncio.Event()
+        self.__closing = False
+
+    @property
+    def id(self) -> str:
+        return self.country.id
+
+    def address_of(self, country_id: str) -> Address:
+        # In local: port address of each country
+        return Address.localhost(self.topology.country(country_id).port)
+
+    # LIFECYCLE ------------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Runs the node until stop() is called or the task is cancelled."""
+        await self.server.start()
+        try:
+            for neighbour in self.neighbours:
+                self.__spawn(self.__connect_to(neighbour), name=f"{self.id}->{neighbour}")
+            await self.__stop_requested.wait()
+        finally:
+            await self.__shutdown()
+
+    def stop(self) -> None:
+        self.__stop_requested.set()
+
+    async def __shutdown(self) -> None:
+        self.__closing = True
+        await self.server.close()
+        tasks = list(self.__tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for connection in [*self.__outgoing.values(), *self.__incoming]:
+            await connection.close()  # peers will see their end of the link closing
+        self.log.info("%s has shut down", self.country.name)
+
+    def __spawn(self, coro: Coroutine, name: str) -> asyncio.Task:
+        """Starts a background activity, keeping a reference to it
+        (asyncio only keeps weak references to tasks) and logging crashes."""
+        task = asyncio.create_task(coro, name=name)
+        self.__tasks.add(task)
+        task.add_done_callback(self.__on_task_done)
+        return task
+
+    def __on_task_done(self, task: asyncio.Task) -> None:
+        self.__tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            self.log.error("Task %s crashed", task.get_name(), exc_info=task.exception())
+
+    # ------------------------------------------------------------------
+
+    """ Trying the connection """
+    async def __connect_to(self, neighbour: str) -> None:
+        delay = RECONNECT_INITIAL_DELAY
+        while True:
+            try:
+                client = await Client.connect(self.address_of(neighbour),
+                                              callback=self.__on_outgoing_event,
+                                              timeout=CONNECT_TIMEOUT)
+                break
+            except OSError:
+                self.log.debug("%s not reachable yet, retrying in %.1fs", neighbour, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, RECONNECT_MAX_DELAY)
+        self.__outgoing[neighbour] = client
+        await self.send(neighbour, Hello(sender=self.id, name=self.country.name))
+
+    async def send(self, neighbour: str, message: Message) -> None:
+        """Sends a message to an adjacent country."""
+        client = self.__outgoing.get(neighbour)
+        if client is None:
+            raise ConnectionError(f"{self.id} has no open link to {neighbour}")
+        await client.send(serialize(message))
+
+    async def __on_outgoing_event(self, event: str, payload: str | None,
+                                  connection: Connection, error: Exception | None) -> None:
+        neighbour = next((n for n, c in self.__outgoing.items() if c is connection), None)
+        match event:
+            case "close":
+                if neighbour is not None:
+                    del self.__outgoing[neighbour]
+                    if not self.__closing:
+                        self.log.debug("Link to %s closed, trying to re-establish it", neighbour)
+                        self.__spawn(self.__connect_to(neighbour), name=f"{self.id}->{neighbour}")
+            case "error":
+                self.log.warning("Error on link to %s: %s", neighbour, error)
+            case "message":
+                self.log.warning("Unexpected message on outgoing link to %s", neighbour)
+
+    # ------------------------------------------------------------------ incoming side
+
+    async def __on_server_event(self, event: str, connection: Connection | None,
+                                address: Address | None, error: Exception | None) -> None:
+        match event:
+            case "listen":
+                self.log.info("%s is up on %s, neighbours: %s",
+                              self.country.name, address, ", ".join(self.neighbours))
+            case "connect":
+                assert connection is not None
+                self.__incoming[connection] = None  # we will know who it is from its first message
+                connection.callback = self.__on_incoming_event
+            case "stop":
+                self.log.debug("Stopped listening for new connections")
+            case "error":
+                self.log.error("Error while accepting a connection: %s", error)
+
+    async def __on_incoming_event(self, event: str, payload: str | None,
+                                  connection: Connection, error: Exception | None) -> None:
+        match event:
+            case "message":
+                assert payload is not None
+                await self.__on_message(payload, connection)
+            case "close":
+                peer = self.__incoming.pop(connection, None)
+                if peer is not None and peer in self.relations:
+                    self.relations.discard(peer)
+                    if not self.__closing:  # don't report links we are closing ourselves
+                        self.log.warning("Lost contact with %s", peer)
+            case "error":
+                who = self.__incoming.get(connection) or connection.remote_address
+                self.log.warning("Error on link from %s: %s", who, error)
+
+    async def __on_message(self, payload: str, connection: Connection) -> None:
+        try:
+            message = deserialize(payload)
+            if not isinstance(message, Message):
+                raise TypeError(f"Expected a Message, got {type(message).__name__}")
+        except Exception as e:
+            self.log.warning("Malformed message from %s, dropping the link: %s",
+                             connection.remote_address, e)
+            await connection.close()
+            return
+        if message.sender not in self.neighbours:
+            self.log.warning("Refusing message from non-neighbour %s", message.sender)
+            await connection.close()
+            return
+        peer = self.__incoming.get(connection)
+        if peer is None:
+            self.__incoming[connection] = message.sender  #first message
+        elif peer != message.sender:
+            self.log.warning("%s suddenly claims to be %s, dropping the link", peer, message.sender)
+            await connection.close()
+            return
+        await self.__dispatch(message)
+
+    async def __dispatch(self, message: Message) -> None:
+        match message:
+            case Hello():
+                await self.__on_hello(message)
+            case _:
+                self.log.warning("No handler for %s", type(message).__name__)
+
+    # HANDLERS ------------------------------------------------------------------
+
+    async def __on_hello(self, message: Hello) -> None:
+        self.relations.add(message.sender)
+        self.log.info("Diplomatic relations established with %s (%d/%d neighbours)",
+                      message.name, len(self.relations), len(self.neighbours))
+
+
+def main(settings: Settings) -> None:
+    setup_logging(settings.log_level)
+    assert settings.country is not None, "A country must be specified"
+    node = CountryNode(settings.country, Topology.load(settings.topology), host=settings.host)
+    try:
+        asyncio.run(node.run())
+    except KeyboardInterrupt:
+        pass
