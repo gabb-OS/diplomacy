@@ -50,6 +50,7 @@ Requires Python >= 3.11 and [Poetry](https://python-poetry.org/) (version pinned
 ```bash
 pip install -r requirements.txt   # installs Poetry
 poetry install                    # project + dev tools in .venv/
+poetry run poe install-hooks      # once per clone: run the checks before every merge into development
 poetry run poe compile            # byte-compile check
 poetry run poe mypy               # static type check
 poetry run poe test               # unit tests
