@@ -1,0 +1,7 @@
+#!/bin/sh
+# A merge that stopped (because of conflicts, or because pre-merge-commit failed) is concluded
+# with `git commit`, and git then runs this hook instead of pre-merge-commit.
+# So: if a merge is in progress, run the same checks; ordinary commits are not checked.
+
+git rev-parse --quiet --verify MERGE_HEAD >/dev/null || exit 0
+exec "$(dirname "$0")/pre-merge-commit"
