@@ -1,4 +1,6 @@
 # diplomacy
+
+[![CI](https://github.com/gabb-OS/diplomacy/actions/workflows/check.yml/badge.svg)](https://github.com/gabb-OS/diplomacy/actions/workflows/check.yml)
 A peer-to-peer geopolitical crysis - Distributed Systems course 2025-2026 @unibo
 
 ## Vision
@@ -40,3 +42,27 @@ The core challenge is dealing with failures in a network where each node has onl
 * Partition: a key country is crashed; its neighbours detect the failure, and the map shows a region of Europe becoming isolated.
 * Cascade: the failure of a central country overloads its neighbours, and the map shows the failure spreading.
 * Recovery: a crashed country is restarted and resumes its role in the network, recovering its state and the messages it missed.
+
+## Development
+
+Requires Python >= 3.11 and [Poetry](https://python-poetry.org/) (version pinned in `requirements.txt`).
+
+```bash
+pip install -r requirements.txt   # installs Poetry
+poetry install                    # project + dev tools in .venv/
+poetry run poe install-hooks      # once per clone: run the checks before every merge into development
+poetry run poe compile            # byte-compile check
+poetry run poe mypy               # static type check
+poetry run poe test               # unit tests
+poetry run poe launch             # the whole map, one process per country (Ctrl+C stops all)
+```
+
+Branching model: each roadmap step is developed on a `feature/...` branch, merged into `development`,
+and `development` reaches `main` through a pull request.
+
+```
+feature/<step> --merge--> development --pull request--> main
+```
+
+Every push to `development` or `main` and every pull request into `main` runs the same checks on
+GitHub Actions (`.github/workflows/check.yml`), on Python 3.11 and 3.14.
