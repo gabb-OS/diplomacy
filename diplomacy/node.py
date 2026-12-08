@@ -6,6 +6,12 @@ Connection model, for each neighbour N:
 
 Every border is backed by two TCP connections - one per direction
 Each node dials all its neighbours (similar to lab3)
+
+Failure detection (heartbeat + timeout):
+- every `heartbeat_period` seconds, a node sends a Heartbeat on each outgoing link,
+  so a healthy link is never silent for long;
+- incoming links have a receive timeout of `heartbeat_timeout` seconds: a neighbour that
+  sends nothing for that long is suspected, i.e. its link is closed and it leaves `relations`
 """
 
 from __future__ import annotations
@@ -15,7 +21,7 @@ from collections.abc import Coroutine
 
 from diplomacy import Settings
 from diplomacy.log import logger, setup_logging
-from diplomacy.messages import Hello, Message
+from diplomacy.messages import Heartbeat, Hello, Message
 from diplomacy.model import Topology
 from diplomacy.remote import Address
 from diplomacy.remote.presentation import deserialize, serialize
@@ -27,16 +33,24 @@ RECONNECT_MAX_DELAY = 5.0      # back-off cap
 
 
 class CountryNode:
-    def __init__(self, country_id: str, topology: Topology, host: str = "127.0.0.1"):
+    def __init__(self, country_id: str, topology: Topology, host: str = "127.0.0.1",
+                 heartbeat_period: float = Settings.heartbeat_period,
+                 heartbeat_timeout: float = Settings.heartbeat_timeout):
+        if heartbeat_period <= 0 or heartbeat_timeout <= heartbeat_period:
+            raise ValueError("Heartbeat timeout must be longer than the (positive) heartbeat period")
+        self.heartbeat_period = heartbeat_period
+        self.heartbeat_timeout = heartbeat_timeout
         self.topology = topology
         self.country = topology.country(country_id)
         self.neighbours = topology.neighbours(country_id)
         self.log = logger.getChild(country_id)
 
-        # Local view of the world ie neighbours that greeted us
+        # Local view of the world ie neighbours that greeted us and have not been silent since
         self.relations: set[str] = set()
 
-        self.server = Server(self.country.port, callback=self.__on_server_event, host=host)
+        # a link on which nothing arrives for heartbeat_timeout seconds is closed by the transport
+        self.server = Server(self.country.port, callback=self.__on_server_event, host=host,
+                             receive_timeout=heartbeat_timeout)
         self.__outgoing: dict[str, Client] = {}               # neighbour -> link we send on
         self.__incoming: dict[Connection, str | None] = {}    # link we receive on -> neighbour (once known)
         self.__tasks: set[asyncio.Task] = set()
@@ -59,6 +73,7 @@ class CountryNode:
         try:
             for neighbour in self.neighbours:
                 self.__spawn(self.__connect_to(neighbour), name=f"{self.id}->{neighbour}")
+            self.__spawn(self.__send_heartbeats(), name=f"{self.id}-heartbeats")
             await self.__stop_requested.wait()
         finally:
             await self.__shutdown()
@@ -115,6 +130,19 @@ class CountryNode:
             raise ConnectionError(f"{self.id} has no open link to {neighbour}")
         await client.send(serialize(message))
 
+    async def __send_heartbeats(self) -> None:
+        while True:
+            await asyncio.sleep(self.heartbeat_period)
+            # in parallel: a neighbour that does not drain its socket must not delay the others
+            await asyncio.gather(*(self.__send_heartbeat(n) for n in list(self.__outgoing)))
+
+    async def __send_heartbeat(self, neighbour: str) -> None:
+        try:
+            async with asyncio.timeout(self.heartbeat_period):
+                await self.send(neighbour, Heartbeat(sender=self.id))
+        except OSError as e:  # link closed meanwhile, or not drained in time (TimeoutError)
+            self.log.debug("Heartbeat to %s not sent: %r", neighbour, e)
+
     async def __on_outgoing_event(self, event: str, payload: str | None,
                                   connection: Connection, error: Exception | None) -> None:
         neighbour = next((n for n, c in self.__outgoing.items() if c is connection), None)
@@ -161,7 +189,10 @@ class CountryNode:
                         self.log.warning("Lost contact with %s", peer)
             case "error":
                 who = self.__incoming.get(connection) or connection.remote_address
-                self.log.warning("Error on link from %s: %s", who, error)
+                if isinstance(error, TimeoutError):
+                    self.log.warning("%s has been silent for %.1fs, suspecting it", who, self.heartbeat_timeout)
+                else:
+                    self.log.warning("Error on link from %s: %s", who, error)
 
     async def __on_message(self, payload: str, connection: Connection) -> None:
         try:
@@ -190,6 +221,8 @@ class CountryNode:
         match message:
             case Hello():
                 await self.__on_hello(message)
+            case Heartbeat():
+                pass  # its arrival has already restarted the link's receive timeout
             case _:
                 self.log.warning("No handler for %s", type(message).__name__)
 
@@ -204,7 +237,9 @@ class CountryNode:
 def main(settings: Settings) -> None:
     setup_logging(settings.log_level)
     assert settings.country is not None, "A country must be specified"
-    node = CountryNode(settings.country, Topology.load(settings.topology), host=settings.host)
+    node = CountryNode(settings.country, Topology.load(settings.topology), host=settings.host,
+                       heartbeat_period=settings.heartbeat_period,
+                       heartbeat_timeout=settings.heartbeat_timeout)
     try:
         asyncio.run(node.run())
     except KeyboardInterrupt:

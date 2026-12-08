@@ -3,8 +3,16 @@
 import asyncio
 import unittest
 
+from diplomacy.messages import Hello
 from diplomacy.model import Country, Topology
 from diplomacy.node import CountryNode
+from diplomacy.remote import Address
+from diplomacy.remote.presentation import serialize
+from diplomacy.remote.tcp import Client
+
+# tiny heartbeat settings, so that failure detection tests run fast
+PERIOD = 0.5
+TIMEOUT = 1.0
 
 
 def line_topology(base_port: int) -> Topology:
@@ -20,6 +28,37 @@ async def wait_until(condition, timeout: float = 5.0) -> None:
     async with asyncio.timeout(timeout):
         while not condition():
             await asyncio.sleep(0.05)
+
+
+async def holds_for(condition, duration: float) -> bool:
+    """True if the condition stays true for the whole duration"""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + duration
+    while loop.time() < end:
+        if not condition():
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+def fast_node(country_id: str, topology: Topology) -> CountryNode:
+    return CountryNode(country_id, topology, heartbeat_period=PERIOD, heartbeat_timeout=TIMEOUT)
+
+
+async def silent_neighbour(node: CountryNode, pretends_to_be: str) -> Client:
+    """A fake neighbour that greets the node and then never sends anything again,
+    as a frozen process (or one behind a silently cut link) would."""
+    async def ignore(*_):
+        pass  # having a callback makes the client notice when the node closes the link
+    async with asyncio.timeout(2):
+        while True:  # the node may not be listening yet
+            try:
+                client = await Client.connect(node.address_of(node.id), callback=ignore)
+                break
+            except OSError:
+                await asyncio.sleep(0.05)
+    await client.send(serialize(Hello(sender=pretends_to_be, name="Fake")))
+    return client
 
 
 class TestDiplomaticRelations(unittest.IsolatedAsyncioTestCase):
@@ -68,6 +107,51 @@ class TestDiplomaticRelations(unittest.IsolatedAsyncioTestCase):
         await wait_until(lambda: "BB" not in aa.relations)
         new_bb = self.start(CountryNode("BB", topology))
         await wait_until(lambda: "BB" in aa.relations and "AA" in new_bb.relations, timeout=10)
+
+
+
+class TestFailureDetection(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.nodes: list[CountryNode] = []
+        self.tasks: list[asyncio.Task] = []
+
+    async def asyncTearDown(self):
+        for node in self.nodes:
+            node.stop()
+        await asyncio.gather(*self.tasks)
+
+    def start(self, node: CountryNode) -> CountryNode:
+        self.nodes.append(node)
+        self.tasks.append(asyncio.create_task(node.run()))
+        return node
+
+    async def test_heartbeats_keep_idle_neighbours_up(self):
+        topology = line_topology(18501)
+        aa, bb = self.start(fast_node("AA", topology)), self.start(fast_node("BB", topology))
+        await wait_until(lambda: "BB" in aa.relations and "AA" in bb.relations)
+        # nothing but heartbeats flows, for several timeouts: nobody gets suspected
+        self.assertTrue(await holds_for(lambda: "BB" in aa.relations and "AA" in bb.relations,
+                                        duration=4 * TIMEOUT))
+
+    async def test_silent_neighbour_is_suspected_and_its_link_closed(self):
+        topology = line_topology(18601)
+        aa = self.start(fast_node("AA", topology))
+        fake_bb = await silent_neighbour(aa, pretends_to_be="BB")
+        self.addAsyncCleanup(fake_bb.close)
+        await wait_until(lambda: "BB" in aa.relations)
+        with self.assertLogs(aa.log, "WARNING") as logs:
+            await wait_until(lambda: "BB" not in aa.relations, timeout=4 * TIMEOUT)
+            await wait_until(lambda: fake_bb.closed, timeout=1)
+        self.assertTrue(any("silent" in line for line in logs.output), logs.output)
+
+
+class TestHeartbeatSettings(unittest.TestCase):
+    topology = line_topology(18701)
+
+    def test_timeout_must_be_longer_than_period(self):
+        for period, timeout in [(1.0, 1.0), (1.0, 0.5), (0.0, 1.0)]:
+            with self.subTest(period=period, timeout=timeout), self.assertRaises(ValueError):
+                CountryNode("AA", self.topology, heartbeat_period=period, heartbeat_timeout=timeout)
 
 
 if __name__ == "__main__":
