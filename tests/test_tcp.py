@@ -88,5 +88,69 @@ class TestClientAndServer(unittest.IsolatedAsyncioTestCase):
             await Client.connect(Address.localhost(self.TEST_PORT + 1), timeout=1)
 
 
+class TestReceiveTimeout(unittest.IsolatedAsyncioTestCase):
+    """A link on which no complete message arrives in time is closed, as a lab3 socket
+    with a timeout would be: the receiver sees 'error' (TimeoutError), then 'close'."""
+
+    TEST_PORT = 54331
+    TIMEOUT = 0.2
+    server_address = Address.localhost(TEST_PORT)
+
+    async def asyncSetUp(self):
+        self.events: asyncio.Queue = asyncio.Queue()
+        self.server_side: Connection | None = None
+        self.server = Server(self.TEST_PORT, callback=self.on_server_event, host="127.0.0.1",
+                             receive_timeout=self.TIMEOUT)
+        await self.server.start()
+
+    async def asyncTearDown(self):
+        await self.server.close()
+        if self.server_side is not None:
+            await self.server_side.close()
+
+    async def on_server_event(self, event, connection, address, error):
+        if event == "connect":
+            self.server_side = connection
+            connection.callback = self.on_connection_event
+
+    async def on_connection_event(self, event, payload, connection, error):
+        await self.events.put((event, payload, error))
+
+    async def events_until_close(self) -> list:
+        events: list = []
+        async with asyncio.timeout(2):
+            while not events or events[-1][0] != "close":
+                events.append(await self.events.get())
+        return events
+
+    def assertTimedOut(self, events: list) -> None:
+        self.assertEqual([event for event, _, _ in events], ["error", "close"])
+        self.assertIsInstance(events[0][2], TimeoutError)
+
+    async def test_silent_peer_is_disconnected(self):
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        client = await Client.connect(self.server_address)  # connects, then says nothing
+        self.assertTimedOut(await self.events_until_close())
+        self.assertGreaterEqual(loop.time() - started, self.TIMEOUT)
+        await client.close()
+
+    async def test_half_sent_frame_does_not_block_the_receiver(self):
+        _, writer = await asyncio.open_connection(*self.server_address.as_tuple())
+        writer.write(frame(b"Hello")[:-2])  # the header announces 5 bytes, only 3 arrive
+        await writer.drain()
+        self.assertTimedOut(await self.events_until_close())
+        writer.close()
+
+    async def test_timeout_applies_between_messages_not_to_the_whole_link(self):
+        client = await Client.connect(self.server_address)
+        for i in range(10):  # 10 * TIMEOUT/4 > TIMEOUT overall, but every gap is shorter
+            await client.send(f"tick {i}")
+            await asyncio.sleep(self.TIMEOUT / 4)
+        await client.close()
+        events = await self.events_until_close()
+        self.assertEqual([event for event, _, _ in events], ["message"] * 10 + ["close"])
+
+
 if __name__ == "__main__":
     unittest.main()
