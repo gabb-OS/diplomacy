@@ -7,8 +7,8 @@ from diplomacy.messages import Hello
 from diplomacy.model import Country, Topology
 from diplomacy.node import CountryNode
 from diplomacy.remote import Address
-from diplomacy.remote.presentation import serialize
-from diplomacy.remote.tcp import Client
+from diplomacy.remote.presentation import deserialize, serialize
+from diplomacy.remote.tcp import Client, Connection, Server
 
 # tiny heartbeat settings, so that failure detection tests run fast
 PERIOD = 0.5
@@ -143,6 +143,42 @@ class TestFailureDetection(unittest.IsolatedAsyncioTestCase):
             await wait_until(lambda: "BB" not in aa.relations, timeout=4 * TIMEOUT)
             await wait_until(lambda: fake_bb.closed, timeout=1)
         self.assertTrue(any("silent" in line for line in logs.output), logs.output)
+
+    async def test_suspected_neighbour_is_redialled(self):
+        topology = line_topology(18801)
+        # fake BB, part 1: it listens on BB's port and collects the links on which AA greets it
+        greeted: asyncio.Queue[Connection] = asyncio.Queue()
+        accepted: list[Connection] = []
+
+        async def on_message(event, payload, connection, error):
+            if event == "message" and isinstance(deserialize(payload), Hello):
+                await greeted.put(connection)
+
+        async def on_connect(event, connection, address, error):
+            if event == "connect":
+                accepted.append(connection)
+                connection.callback = on_message
+
+        async def close_accepted():
+            for connection in accepted:
+                await connection.close()
+
+        fake_bb_server = Server(topology.country("BB").port, callback=on_connect, host="127.0.0.1")
+        await fake_bb_server.start()
+        self.addAsyncCleanup(fake_bb_server.close)
+        self.addAsyncCleanup(close_accepted)
+
+        aa = self.start(fast_node("AA", topology))
+        first_link = await asyncio.wait_for(greeted.get(), timeout=2)  # AA dialled BB and greeted it
+        # fake BB, part 2: it greets AA, then never speaks again
+        fake_bb = await silent_neighbour(aa, pretends_to_be="BB")
+        self.addAsyncCleanup(fake_bb.close)
+        await wait_until(lambda: "BB" in aa.relations)
+
+        # suspecting BB, AA closes its outgoing link too, and dials BB again
+        await wait_until(lambda: first_link.closed, timeout=4 * TIMEOUT)
+        second_link = await asyncio.wait_for(greeted.get(), timeout=2)
+        self.assertIsNot(first_link, second_link)
 
 
 class TestHeartbeatSettings(unittest.TestCase):

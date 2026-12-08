@@ -11,7 +11,9 @@ Failure detection (heartbeat + timeout):
 - every `heartbeat_period` seconds, a node sends a Heartbeat on each outgoing link,
   so a healthy link is never silent for long;
 - incoming links have a receive timeout of `heartbeat_timeout` seconds: a neighbour that
-  sends nothing for that long is suspected, i.e. its link is closed and it leaves `relations`
+  sends nothing for that long is suspected, i.e. its link is closed and it leaves `relations`;
+- losing a neighbour (suspected or crashed) tears down the whole border: our outgoing link
+  to it is closed too and redialled, so the border is rebuilt when the neighbour is back
 """
 
 from __future__ import annotations
@@ -187,12 +189,21 @@ class CountryNode:
                     self.relations.discard(peer)
                     if not self.__closing:  # don't report links we are closing ourselves
                         self.log.warning("Lost contact with %s", peer)
+                        await self.__tear_down_border(peer)
             case "error":
                 who = self.__incoming.get(connection) or connection.remote_address
                 if isinstance(error, TimeoutError):
                     self.log.warning("%s has been silent for %.1fs, suspecting it", who, self.heartbeat_timeout)
                 else:
                     self.log.warning("Error on link from %s: %s", who, error)
+
+    async def __tear_down_border(self, neighbour: str) -> None:
+        """A lost neighbour is treated as crashed in both directions: we also close our link towards it
+        and __on_outgoing_event redials it until the neighbour is back. 
+        The neighbour, if alive, sees the close and loses contact with us too."""
+        outgoing = self.__outgoing.get(neighbour)
+        if outgoing is not None:
+            await outgoing.close()
 
     async def __on_message(self, payload: str, connection: Connection) -> None:
         try:
