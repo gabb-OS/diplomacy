@@ -1,7 +1,7 @@
 """Presentation layer: messages <-> JSON strings (same design as dpongpy)."""
 
 import json
-from diplomacy.messages import Hello
+from diplomacy.messages import Heartbeat, Hello
 
 # true = output easier to read via newlines and spaces (but increased messages size)
 _DEBUG = True
@@ -40,6 +40,9 @@ class Serializer:
     def _serialize_hello(self, message: Hello):
         return self._to_dict(message, "sender", "name")
 
+    def _serialize_heartbeat(self, message: Heartbeat):
+        return self._to_dict(message, "sender")
+
 
 class Deserializer:
     def deserialize(self, input: str):
@@ -66,6 +69,9 @@ class Deserializer:
 
     def _deserialize_hello(self, obj):
         return Hello(*self._from_dict(obj, "sender", "name"))
+
+    def _deserialize_heartbeat(self, obj):
+        return Heartbeat(*self._from_dict(obj, "sender"))
 
 
 DEFAULT_SERIALIZER = Serializer()

@@ -11,3 +11,9 @@ class Message:
 @dataclass(frozen=True)
 class Hello(Message):
     name: str
+
+
+@dataclass(frozen=True)
+class Heartbeat(Message):
+    """"I am still alive": sent periodically to every neighbour, it carries no data.
+    Its only purpose is to keep a healthy link from ever being silent."""
