@@ -221,12 +221,22 @@ class CountryNode:
             return
         peer = self.__incoming.get(connection)
         if peer is None:
-            self.__incoming[connection] = message.sender  #first message
+            await self.__identify(connection, message.sender)
         elif peer != message.sender:
             self.log.warning("%s suddenly claims to be %s, dropping the link", peer, message.sender)
             await connection.close()
             return
         await self.__dispatch(message)
+
+    async def __identify(self, connection: Connection, neighbour: str) -> None:
+        """Binds a new incoming link to the neighbour that sent its first message.
+        Eventual old link is closed silently"""
+        stale = [link for link, peer in self.__incoming.items() if peer == neighbour]
+        self.__incoming[connection] = neighbour
+        for link in stale:
+            self.__incoming[link] = None  # no longer the neighbour's link: its 'close' is not a loss
+            self.log.debug("%s dialled us again, closing its previous link", neighbour)
+            await link.close()
 
     async def __dispatch(self, message: Message) -> None:
         match message:

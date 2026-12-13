@@ -180,6 +180,20 @@ class TestFailureDetection(unittest.IsolatedAsyncioTestCase):
         second_link = await asyncio.wait_for(greeted.get(), timeout=2)
         self.assertIsNot(first_link, second_link)
 
+    async def test_newer_link_from_a_neighbour_replaces_the_stale_one(self):
+        topology = line_topology(18901)
+        aa = self.start(fast_node("AA", topology))
+        old_bb = await silent_neighbour(aa, pretends_to_be="BB")
+        self.addAsyncCleanup(old_bb.close)
+        await wait_until(lambda: "BB" in aa.relations)
+        # BB dials again (e.g. it restarted) while its old link is still open at AA
+        with self.assertNoLogs(aa.log, "WARNING"):  # replacing a link is not losing the neighbour
+            new_bb = await silent_neighbour(aa, pretends_to_be="BB")
+            self.addAsyncCleanup(new_bb.close)
+            await wait_until(lambda: old_bb.closed, timeout=TIMEOUT / 2)
+        self.assertIn("BB", aa.relations)
+        self.assertFalse(new_bb.closed)
+
 
 class TestHeartbeatSettings(unittest.TestCase):
     topology = line_topology(18701)
