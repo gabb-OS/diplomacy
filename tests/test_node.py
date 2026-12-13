@@ -1,7 +1,13 @@
 """Integration tests: real nodes on real localhost sockets, inside one event loop."""
 
 import asyncio
+import json
+import os
+import signal
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from diplomacy.messages import Hello
 from diplomacy.model import Country, Topology
@@ -193,6 +199,55 @@ class TestFailureDetection(unittest.IsolatedAsyncioTestCase):
             await wait_until(lambda: old_bb.closed, timeout=TIMEOUT / 2)
         self.assertIn("BB", aa.relations)
         self.assertFalse(new_bb.closed)
+
+
+@unittest.skipUnless(hasattr(signal, "SIGSTOP"), "needs POSIX signals to freeze a process")
+class TestFrozenProcess(unittest.IsolatedAsyncioTestCase):
+    """The Ctrl+Z scenario, for real: BB runs as a separate OS process and gets frozen with SIGSTOP.
+    A frozen process keeps its sockets open (its kernel still answers for it), so no 'close' ever
+    reaches AA: only the missing heartbeats can reveal it."""
+
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.topology_file = Path(directory.name) / "pair.json"
+        self.topology_file.write_text(json.dumps({
+            "countries": {"AA": {"name": "Alpha", "port": 19001}, "BB": {"name": "Beta", "port": 19002}},
+            "borders": [["AA", "BB"]],
+        }))
+        self.aa = fast_node("AA", Topology.load(self.topology_file))
+        self.aa_task = asyncio.create_task(self.aa.run())
+
+    async def asyncTearDown(self):
+        self.aa.stop()
+        await self.aa_task
+
+    async def start_process(self, country_id: str) -> asyncio.subprocess.Process:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "diplomacy", country_id, "--topology", str(self.topology_file),
+            "--heartbeat-period", str(PERIOD), "--heartbeat-timeout", str(TIMEOUT),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+
+        async def kill():
+            if process.returncode is None:
+                process.send_signal(signal.SIGCONT)  # a stopped process would not handle SIGTERM
+                process.terminate()
+                await process.wait()
+        self.addAsyncCleanup(kill)
+        return process
+
+    async def test_frozen_neighbour_is_suspected_and_comes_back(self):
+        bb = await self.start_process("BB")
+        await wait_until(lambda: "BB" in self.aa.relations, timeout=10)
+
+        bb.send_signal(signal.SIGSTOP)  # Ctrl+Z
+        with self.assertLogs(self.aa.log, "WARNING") as logs:
+            await wait_until(lambda: "BB" not in self.aa.relations, timeout=3 * TIMEOUT)
+        # detected by the silence, not by a closed connection
+        self.assertTrue(any("silent" in line for line in logs.output), logs.output)
+
+        bb.send_signal(signal.SIGCONT)  # fg
+        await wait_until(lambda: "BB" in self.aa.relations, timeout=3 * TIMEOUT)
 
 
 class TestHeartbeatSettings(unittest.TestCase):
