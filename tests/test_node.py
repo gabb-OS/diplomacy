@@ -9,12 +9,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from diplomacy.messages import Hello
+from diplomacy.messages import Hello, RouteVector
 from diplomacy.model import Country, Topology
 from diplomacy.node import CountryNode
 from diplomacy.remote import Address
 from diplomacy.remote.presentation import deserialize, serialize
 from diplomacy.remote.tcp import Client, Connection, Server
+from diplomacy.routing import Route
 
 # tiny heartbeat settings, so that failure detection tests run fast
 PERIOD = 0.5
@@ -67,7 +68,9 @@ async def silent_neighbour(node: CountryNode, pretends_to_be: str) -> Client:
     return client
 
 
-class TestDiplomaticRelations(unittest.IsolatedAsyncioTestCase):
+class NodeTestCase(unittest.IsolatedAsyncioTestCase):
+    """Runs nodes in the event loop of the test, and stops them at the end."""
+
     async def asyncSetUp(self):
         self.nodes: list[CountryNode] = []
         self.tasks: list[asyncio.Task] = []
@@ -82,6 +85,8 @@ class TestDiplomaticRelations(unittest.IsolatedAsyncioTestCase):
         self.tasks.append(asyncio.create_task(node.run()))
         return node
 
+
+class TestDiplomaticRelations(NodeTestCase):
     async def test_neighbours_and_only_neighbours_greet_each_other(self):
         topology = line_topology(18101)
         aa, bb, cc = (self.start(CountryNode(c, topology)) for c in ("AA", "BB", "CC"))
@@ -116,21 +121,7 @@ class TestDiplomaticRelations(unittest.IsolatedAsyncioTestCase):
 
 
 
-class TestFailureDetection(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.nodes: list[CountryNode] = []
-        self.tasks: list[asyncio.Task] = []
-
-    async def asyncTearDown(self):
-        for node in self.nodes:
-            node.stop()
-        await asyncio.gather(*self.tasks)
-
-    def start(self, node: CountryNode) -> CountryNode:
-        self.nodes.append(node)
-        self.tasks.append(asyncio.create_task(node.run()))
-        return node
-
+class TestFailureDetection(NodeTestCase):
     async def test_heartbeats_keep_idle_neighbours_up(self):
         topology = line_topology(18501)
         aa, bb = self.start(fast_node("AA", topology)), self.start(fast_node("BB", topology))
@@ -199,6 +190,115 @@ class TestFailureDetection(unittest.IsolatedAsyncioTestCase):
             await wait_until(lambda: old_bb.closed, timeout=TIMEOUT / 2)
         self.assertIn("BB", aa.relations)
         self.assertFalse(new_bb.closed)
+
+
+class FakeNeighbour:
+    """Plays a country by hand, on both links of a border: it records the vectors the node sends to it,
+    and sends to the node only what the test wants."""
+
+    def __init__(self, country_id: str, topology: Topology):
+        self.id = country_id
+        self.vectors: list[dict[str, int]] = []
+        self.__server = Server(topology.country(country_id).port, callback=self.__on_connect, host="127.0.0.1")
+        self.__links: list[Connection] = []
+
+    async def listen(self) -> None:
+        await self.__server.start()
+
+    async def greet(self, node: CountryNode) -> None:
+        self.__client = await silent_neighbour(node, pretends_to_be=self.id)
+        self.__links.append(self.__client)
+
+    async def send_vector(self, **costs: int) -> None:
+        await self.__client.send(serialize(RouteVector(sender=self.id, costs=costs)))
+
+    async def close(self) -> None:
+        await self.__server.close()
+        for link in self.__links:
+            await link.close()
+
+    async def __on_connect(self, event, connection, address, error) -> None:
+        if event == "connect":
+            self.__links.append(connection)
+            connection.callback = self.__on_message
+
+    async def __on_message(self, event, payload, connection, error) -> None:
+        if event == "message" and isinstance(message := deserialize(payload), RouteVector):
+            self.vectors.append(message.costs)
+
+
+class TestRouting(NodeTestCase):
+    async def test_far_country_is_learnt_through_a_neighbour(self):
+        topology = line_topology(19101)
+        aa, bb, cc = (self.start(CountryNode(c, topology)) for c in ("AA", "BB", "CC"))
+        await wait_until(lambda: all(len(n.routing.routes) == 2 for n in (aa, bb, cc)))
+        self.assertEqual(aa.routing.routes, {"BB": Route("BB", 1), "CC": Route("BB", 2)})
+        self.assertEqual(cc.routing.routes, {"BB": Route("BB", 1), "AA": Route("BB", 2)})
+
+    async def test_far_country_that_stops_becomes_unreachable(self):
+        topology = line_topology(19201)
+        aa, _, cc = (self.start(CountryNode(c, topology)) for c in ("AA", "BB", "CC"))
+        await wait_until(lambda: aa.routing.next_hop("CC") == "BB")
+        cc.stop()
+        await wait_until(lambda: aa.routing.next_hop("CC") is None)  # AA has no link with CC: BB told it
+        self.assertEqual(aa.routing.next_hop("BB"), "BB")
+
+    async def test_ring_reroutes_around_a_crash_and_back(self):
+        ids = ("AA", "BB", "CC", "DD")
+        topology = Topology([Country(c, c, 19301 + i) for i, c in enumerate(ids)],
+                            [("AA", "BB"), ("BB", "CC"), ("CC", "DD"), ("DD", "AA")])
+        aa, bb, cc, dd = (self.start(CountryNode(c, topology)) for c in ids)
+        await wait_until(lambda: all(len(n.routing.routes) == 3 for n in (aa, bb, cc, dd)))
+        self.assertEqual(aa.routing.routes["CC"], Route("BB", 2))
+
+        bb.stop()
+        await wait_until(lambda: all(n.routing.next_hop("BB") is None for n in (aa, cc, dd)))
+        await wait_until(lambda: aa.routing.routes["CC"] == Route("DD", 2))
+
+        await self.tasks[1]  # BB is completely down
+        new_bb = self.start(CountryNode("BB", topology))
+        await wait_until(lambda: aa.routing.routes["CC"] == Route("BB", 2) and len(new_bb.routing.routes) == 3)
+
+    async def test_neighbour_is_a_next_hop_only_when_we_can_also_send_to_it(self):
+        topology = line_topology(19401)
+        aa = self.start(CountryNode("AA", topology))
+        bb = FakeNeighbour("BB", topology)
+        self.addAsyncCleanup(bb.close)
+        await bb.greet(aa)  # AA hears BB, but nobody listens on BB's port yet: AA has no link towards it
+        await wait_until(lambda: "BB" in aa.relations)
+        self.assertIsNone(aa.routing.next_hop("BB"))
+        await bb.listen()
+        await wait_until(lambda: aa.routing.next_hop("BB") == "BB")
+
+    async def fake_border(self, base_port: int, route_refresh: float) -> tuple[CountryNode, FakeNeighbour]:
+        """AA, a real node, with an open border with a fake BB that has received its first vector"""
+        topology = line_topology(base_port)
+        bb = FakeNeighbour("BB", topology)
+        self.addAsyncCleanup(bb.close)
+        await bb.listen()
+        aa = self.start(CountryNode("AA", topology, route_refresh=route_refresh))
+        await bb.greet(aa)
+        await wait_until(lambda: aa.routing.next_hop("BB") == "BB" and bb.vectors)
+        return aa, bb
+
+    async def test_vector_is_sent_on_changes_only_until_the_refresh(self):
+        aa, bb = await self.fake_border(19501, route_refresh=60)
+        await bb.send_vector(BB=0, CC=1)
+        await wait_until(lambda: aa.routing.routes.get("CC") == Route("BB", 2))
+        # poisoned reverse, over the network: AA reaches CC through BB, so it does not offer itself to BB
+        await wait_until(lambda: bb.vectors[-1] == {"AA": 0, "BB": 16, "CC": 16})
+        sent = len(bb.vectors)
+        await bb.send_vector(BB=0, CC=1)
+        self.assertTrue(await holds_for(lambda: len(bb.vectors) == sent, duration=0.5))
+
+    async def test_refresh_is_not_postponed_by_the_vectors_we_receive(self):
+        aa, bb = await self.fake_border(19601, route_refresh=0.4)
+        sent = len(bb.vectors)
+        for _ in range(12):
+            await bb.send_vector(BB=0)
+            await asyncio.sleep(0.1)
+        self.assertGreaterEqual(len(bb.vectors), sent + 2)
+        self.assertEqual(bb.vectors[-1], bb.vectors[sent - 1])
 
 
 @unittest.skipUnless(hasattr(signal, "SIGSTOP"), "needs POSIX signals to freeze a process")
