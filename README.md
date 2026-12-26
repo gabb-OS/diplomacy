@@ -57,6 +57,35 @@ poetry run poe test               # unit tests
 poetry run poe launch             # the whole map, one process per country (Ctrl+C stops all)
 ```
 
+## Status
+
+- **Step 1, neighbours greet each other.** Each country is a separate process that talks only to its land
+  neighbours over TCP (two connections per border, one per direction), greets them with `Hello`, notices a
+  neighbour that closes its connection and redials it automatically.
+- **Step 2, failure detection.** Each country sends a `Heartbeat` to every neighbour once per period; a
+  neighbour from which nothing arrives for a whole timeout is *suspected*: its link is closed, it leaves the
+  country's relations, and the border is torn down and redialled until the neighbour greets again. This
+  detects neighbours that are frozen or cut off, which never close their connection.
+
+Failure detector settings (the defaults are shown; the launcher forwards them to every country):
+
+```bash
+poetry run python -m diplomacy FR --heartbeat-period 1 --heartbeat-timeout 3
+poetry run poe launch --heartbeat-period 1 --heartbeat-timeout 3
+```
+
+Try it with two terminals:
+
+```bash
+poetry run python -m diplomacy PT   # terminal 1
+poetry run python -m diplomacy ES   # terminal 2, then press Ctrl+Z to freeze Spain
+```
+
+Within 3 seconds Portugal logs `ES has been silent for 3.0s, suspecting it` and `Lost contact with ES`.
+Type `fg` in terminal 2 to resume Spain: the two countries greet each other again.
+
+## Branching
+
 Branching model: each roadmap step is developed on a `feature/...` branch, merged into `development`,
 and `development` reaches `main` through a pull request.
 
