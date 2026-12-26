@@ -7,14 +7,15 @@ import signal
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
-from diplomacy.messages import Hello, RouteVector
+from diplomacy.messages import Data, Hello, Message, RouteVector
 from diplomacy.model import Country, Topology
 from diplomacy.node import CountryNode
 from diplomacy.remote import Address
 from diplomacy.remote.presentation import deserialize, serialize
-from diplomacy.remote.tcp import Client, Connection, Server
+from diplomacy.remote.tcp import MAX_MESSAGE_SIZE, Client, Connection, Server
 from diplomacy.routing import Route
 
 # tiny heartbeat settings, so that failure detection tests run fast
@@ -193,12 +194,14 @@ class TestFailureDetection(NodeTestCase):
 
 
 class FakeNeighbour:
-    """Plays a country by hand, on both links of a border: it records the vectors the node sends to it,
-    and sends to the node only what the test wants."""
+    """Plays a country by hand, on both links of a border: it records the vectors and the data the node
+    sends to it, and sends to the node only what the test wants."""
 
     def __init__(self, country_id: str, topology: Topology):
         self.id = country_id
         self.vectors: list[dict[str, int]] = []
+        self.data: list[Data] = []
+        self.bounces = False
         self.__server = Server(topology.country(country_id).port, callback=self.__on_connect, host="127.0.0.1")
         self.__links: list[Connection] = []
 
@@ -209,8 +212,11 @@ class FakeNeighbour:
         self.__client = await silent_neighbour(node, pretends_to_be=self.id)
         self.__links.append(self.__client)
 
+    async def send(self, message: Message) -> None:
+        await self.__client.send(serialize(message))
+
     async def send_vector(self, **costs: int) -> None:
-        await self.__client.send(serialize(RouteVector(sender=self.id, costs=costs)))
+        await self.send(RouteVector(sender=self.id, costs=costs))
 
     async def close(self) -> None:
         await self.__server.close()
@@ -223,8 +229,16 @@ class FakeNeighbour:
             connection.callback = self.__on_message
 
     async def __on_message(self, event, payload, connection, error) -> None:
-        if event == "message" and isinstance(message := deserialize(payload), RouteVector):
-            self.vectors.append(message.costs)
+        if event != "message":
+            return
+        match message := deserialize(payload):
+            case RouteVector():
+                self.vectors.append(message.costs)
+            case Data():
+                self.data.append(message)
+                if self.bounces:
+                    await self.send(replace(message, sender=self.id, ttl=message.ttl - 1,
+                                            path=(*message.path, self.id)))
 
 
 class TestRouting(NodeTestCase):
@@ -299,6 +313,103 @@ class TestRouting(NodeTestCase):
             await asyncio.sleep(0.1)
         self.assertGreaterEqual(len(bb.vectors), sent + 2)
         self.assertEqual(bb.vectors[-1], bb.vectors[sent - 1])
+
+
+class TestForwarding(NodeTestCase):
+    async def test_message_crosses_the_countries_in_between(self):
+        topology = line_topology(19701)
+        aa, bb, cc = (self.start(CountryNode(c, topology)) for c in ("AA", "BB", "CC"))
+        await wait_until(lambda: aa.routing.next_hop("CC") == "BB")
+        self.assertTrue(await aa.send_data("CC", "hello"))
+        await wait_until(lambda: cc.inbox)
+        [message] = cc.inbox
+        self.assertEqual((message.src, message.dst, message.payload), ("AA", "CC", "hello"))
+        self.assertEqual(message.path, ("AA", "BB", "CC"))
+        self.assertEqual(bb.inbox, [])  # BB only forwarded it
+
+    async def test_message_takes_another_way_after_a_crash(self):
+        ids = ("AA", "BB", "CC", "DD")
+        topology = Topology([Country(c, c, 19801 + i) for i, c in enumerate(ids)],
+                            [("AA", "BB"), ("BB", "CC"), ("CC", "DD"), ("DD", "AA")])
+        aa, bb, cc, _ = (self.start(CountryNode(c, topology)) for c in ids)
+        await wait_until(lambda: len(aa.routing.routes) == 3)
+        await aa.send_data("CC", "before")
+        await wait_until(lambda: len(cc.inbox) == 1)
+        bb.stop()
+        await wait_until(lambda: aa.routing.next_hop("CC") == "DD")
+        await aa.send_data("CC", "after")
+        await wait_until(lambda: len(cc.inbox) == 2)
+        self.assertEqual([m.path for m in cc.inbox], [("AA", "BB", "CC"), ("AA", "DD", "CC")])
+
+    async def test_source_knows_at_once_that_it_has_no_route(self):
+        aa = self.start(CountryNode("AA", line_topology(19901)))  # nobody else is up
+        with self.assertLogs(aa.log, "WARNING") as logs:
+            self.assertFalse(await aa.send_data("CC", "hello"))
+        self.assertIn("no route", logs.output[0])
+
+    async def test_message_without_a_route_is_dropped_on_the_way(self):
+        topology = line_topology(20001)
+        aa = FakeNeighbour("AA", topology)
+        self.addAsyncCleanup(aa.close)
+        await aa.listen()
+        bb = self.start(CountryNode("BB", topology))
+        await aa.greet(bb)
+        await wait_until(lambda: "AA" in bb.relations)
+        with self.assertLogs(bb.log, "WARNING") as logs:  # AA still believes that BB reaches CC, which is down
+            await aa.send(Data(sender="AA", src="AA", dst="CC", payload="hello", ttl=16, path=("AA",)))
+            await wait_until(lambda: logs.output)
+        self.assertIn("no route (path: AA > BB)", logs.output[0])
+        self.assertEqual(aa.data, [])  # the source is not told
+
+    async def test_ttl_stops_a_message_caught_in_a_loop(self):
+        topology = line_topology(20101)
+        bb = FakeNeighbour("BB", topology)
+        self.addAsyncCleanup(bb.close)
+        await bb.listen()
+        aa = self.start(CountryNode("AA", topology))
+        await bb.greet(aa)
+        await wait_until(lambda: aa.routing.next_hop("BB") == "BB")
+        await bb.send_vector(BB=0, CC=1)  # AA now believes that BB reaches CC...
+        await wait_until(lambda: aa.routing.next_hop("CC") == "BB")
+        bb.bounces = True  # ...while BB hands every message back to AA
+        with self.assertLogs(aa.log, "WARNING") as logs:
+            self.assertTrue(await aa.send_data("CC", "hello"))  # it did leave: AA cannot know more than this
+            await wait_until(lambda: logs.output)
+        self.assertIn("TTL expired", logs.output[0])
+        self.assertEqual([m.ttl for m in bb.data], [16, 14, 12, 10, 8, 6, 4, 2])
+
+    async def test_message_too_large_to_forward_does_not_break_the_border(self):
+        topology = line_topology(20201)
+        aa, bb, cc = (self.start(CountryNode(c, topology)) for c in ("AA", "BB", "CC"))
+        await wait_until(lambda: aa.routing.next_hop("CC") == "BB")
+        # as large as a frame can be when it leaves AA: at BB the path is longer, and it no longer fits
+        empty = serialize(Data(sender="AA", src="AA", dst="CC", payload="", ttl=16, path=("AA",)))
+        with self.assertLogs(bb.log, "WARNING") as logs:
+            self.assertTrue(await aa.send_data("CC", "x" * (MAX_MESSAGE_SIZE - len(empty))))
+            await wait_until(lambda: logs.output)
+        self.assertIn("could not hand it to CC", logs.output[0])
+        await aa.send_data("CC", "small")  # the borders are still open
+        await wait_until(lambda: [m.payload for m in cc.inbox] == ["small"])
+
+    async def test_neighbour_that_does_not_read_cannot_block_us(self):
+        topology = line_topology(20301)
+        writers: list[asyncio.StreamWriter] = []
+
+        async def never_read(_, writer):
+            writers.append(writer)
+
+        server = await asyncio.start_server(never_read, "127.0.0.1", topology.country("BB").port)
+        self.addCleanup(lambda: [writer.close() for writer in writers])
+        self.addCleanup(server.close)
+        aa = self.start(CountryNode("AA", topology, heartbeat_period=0.3, heartbeat_timeout=5))
+        fake_bb = await silent_neighbour(aa, pretends_to_be="BB")
+        self.addAsyncCleanup(fake_bb.close)
+        await wait_until(lambda: aa.routing.next_hop("BB") == "BB")
+        with self.assertLogs(aa.log, "WARNING") as logs:
+            async with asyncio.timeout(4):  # the first ones fill the socket buffers, then AA gives up
+                while await aa.send_data("BB", "x" * 500_000):
+                    pass
+        self.assertIn("could not hand it to BB", logs.output[0])
 
 
 @unittest.skipUnless(hasattr(signal, "SIGSTOP"), "needs POSIX signals to freeze a process")

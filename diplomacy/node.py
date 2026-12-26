@@ -19,26 +19,32 @@ Routing (distance-vector, the logic is in routing.py):
 - a border is *open* when both its links are up: only then the neighbour is used in our routes;
 - whenever our routes change we send our whole vector to every neighbour with an open border;
 - we send it again `route_refresh` seconds after the last time we SENT it, even if nothing changed.
+
+Forwarding (best effort, like IP):
+- a Data message is handed over from neighbour to neighbour, each one choosing the next hop from its own routes;
+- a country that cannot hand it over drops it and logs why, but does not tell the source.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine
+from dataclasses import replace
 
 from diplomacy import Settings
 from diplomacy.log import logger, setup_logging
-from diplomacy.messages import Heartbeat, Hello, Message, RouteVector
+from diplomacy.messages import Data, Heartbeat, Hello, Message, RouteVector
 from diplomacy.model import Topology
 from diplomacy.remote import Address
 from diplomacy.remote.presentation import deserialize, serialize
 from diplomacy.remote.tcp import Client, Connection, Server
-from diplomacy.routing import RoutingTable
+from diplomacy.routing import INFINITY, RoutingTable
 
 CONNECT_TIMEOUT = 2.0          # seconds to wait for a single connection attempt
 RECONNECT_INITIAL_DELAY = 0.5  # first back-off delay when a neighbour is unreachable
 RECONNECT_MAX_DELAY = 2.0      # back-off cap: a restarted neighbour is back in our routes within this time
 ROUTE_REFRESH = 5.0            # seconds after which an unchanged vector is sent again
+INITIAL_TTL = INFINITY         # borders a message may cross: every valid route is shorter than this
 ROUTES_SETTLED = 0.5           # seconds without changes after which our routes are logged
 
 
@@ -62,6 +68,7 @@ class CountryNode:
         self.routing = RoutingTable(country_id)
         self.__must_advertise = asyncio.Event()  # set when the neighbours have to be told our vector
         self.__routes_report: asyncio.Task | None = None
+        self.inbox: list[Data] = []  # messages delivered to us, with the whole path they followed
 
         # a link on which nothing arrives for heartbeat_timeout seconds is closed by the transport
         self.server = Server(self.country.port, callback=self.__on_server_event, host=host,
@@ -153,13 +160,16 @@ class CountryNode:
             # in parallel: a neighbour that does not drain its socket must not delay the others
             await asyncio.gather(*(self.__try_send(n, Heartbeat(sender=self.id)) for n in list(self.__outgoing)))
 
-    async def __try_send(self, neighbour: str, message: Message) -> None:
-        """Best effort: a neighbour that does not read can block us for one heartbeat period at most."""
+    async def __try_send(self, neighbour: str, message: Message) -> bool:
+        """Best effort: a neighbour that does not read can block us for one heartbeat period at most.
+        True if the message was handed to the link, which does not mean that the neighbour has read it."""
         try:
             async with asyncio.timeout(self.heartbeat_period):
                 await self.send(neighbour, message)
-        except OSError as e:  # link closed meanwhile, or not drained in time (TimeoutError)
+            return True
+        except (OSError, ValueError) as e:  # link closed, not drained in time (TimeoutError), or message too large
             self.log.debug("%s to %s not sent: %r", type(message).__name__, neighbour, e)
+            return False
 
     async def __on_outgoing_event(self, event: str, payload: str | None,
                                   connection: Connection, error: Exception | None) -> None:
@@ -264,6 +274,8 @@ class CountryNode:
                 pass  # its arrival has already restarted the link's receive timeout
             case RouteVector():
                 self.__on_routes(self.routing.update(message.sender, message.costs))
+            case Data():
+                await self.__on_data(message)
             case _:
                 self.log.warning("No handler for %s", type(message).__name__)
 
@@ -319,6 +331,41 @@ class CountryNode:
             await asyncio.gather(*(
                 self.__try_send(n, RouteVector(sender=self.id, costs=self.routing.vector_for(n)))
                 for n in open_borders))
+
+    # FORWARDING ----------------------------------------------------------------
+
+    async def send_data(self, destination: str, payload: str) -> bool:
+        """Sends a text to any country. 
+        False: did not leave (e.g. no route).
+        True: it was handed to the first neighbour (not necessarily meaning DELIVERED)"""
+        return await self.__forward(Data(sender=self.id, src=self.id, dst=destination, payload=payload,
+                                         ttl=INITIAL_TTL, path=(self.id,)))
+
+    async def __on_data(self, message: Data) -> None:
+        # messages are immutable: at every hop we build a new one
+        message = replace(message, sender=self.id, ttl=message.ttl - 1, path=(*message.path, self.id))
+        if message.dst == self.id:
+            self.inbox.append(message)
+            self.log.info("Message from %s: %s (path: %s)", message.src, message.payload, " > ".join(message.path))
+        elif message.ttl <= 0:
+            self.__drop(message, "TTL expired")
+        else:
+            await self.__forward(message)
+
+    async def __forward(self, message: Data) -> bool:
+        next_hop = self.routing.next_hop(message.dst)
+        if next_hop is None:
+            self.__drop(message, "no route")
+            return False
+        self.log.debug("Message from %s to %s: handing it to %s", message.src, message.dst, next_hop)
+        if not await self.__try_send(next_hop, message):
+            self.__drop(message, f"could not hand it to {next_hop}")
+            return False
+        return True
+
+    def __drop(self, message: Data, reason: str) -> None:
+        self.log.warning("Message from %s to %s dropped, %s (path: %s)",
+                         message.src, message.dst, reason, " > ".join(message.path))
 
 
 def main(settings: Settings) -> None:
