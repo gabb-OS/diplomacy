@@ -1,7 +1,7 @@
 """Presentation layer: messages <-> JSON strings (same design as dpongpy)."""
 
 import json
-from diplomacy.messages import Heartbeat, Hello
+from diplomacy.messages import Data, Heartbeat, Hello, RouteVector
 
 # true = output easier to read via newlines and spaces (but increased messages size)
 _DEBUG = True
@@ -43,6 +43,12 @@ class Serializer:
     def _serialize_heartbeat(self, message: Heartbeat):
         return self._to_dict(message, "sender")
 
+    def _serialize_routevector(self, message: RouteVector):
+        return self._to_dict(message, "sender", "costs")
+
+    def _serialize_data(self, message: Data):
+        return self._to_dict(message, "sender", "src", "dst", "payload", "ttl", "path")
+
 
 class Deserializer:
     def deserialize(self, input: str):
@@ -72,6 +78,13 @@ class Deserializer:
 
     def _deserialize_heartbeat(self, obj):
         return Heartbeat(*self._from_dict(obj, "sender"))
+
+    def _deserialize_routevector(self, obj):
+        return RouteVector(*self._from_dict(obj, "sender", "costs"))
+
+    def _deserialize_data(self, obj):
+        *fields, path = self._from_dict(obj, "sender", "src", "dst", "payload", "ttl", "path")
+        return Data(*fields, path=tuple(path))  # the path arrives as a list
 
 
 DEFAULT_SERIALIZER = Serializer()
