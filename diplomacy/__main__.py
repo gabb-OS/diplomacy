@@ -20,6 +20,11 @@ def arg_parser() -> argparse.ArgumentParser:
                            help="Seconds between two heartbeats to the same neighbour")
     detection.add_argument("--heartbeat-timeout", type=float, default=diplomacy.Settings.heartbeat_timeout,
                            help="Seconds of silence after which a neighbour is suspected")
+    messages = ap.add_argument_group("messages")
+    messages.add_argument("--send", nargs=2, metavar=("COUNTRY", "TEXT"),
+                          help="Send a text to any country, as soon as there is a route to it")
+    messages.add_argument("--every", type=float, metavar="SECONDS",
+                          help="Repeat --send every SECONDS (default: send only once)")
     logging = ap.add_argument_group("logging")
     logging.add_argument("--log-level", "-l", default="INFO", help="DEBUG, INFO, WARNING, ...")
     return ap
@@ -33,9 +38,15 @@ def args_to_settings(args) -> diplomacy.Settings:
     settings.heartbeat_period = args.heartbeat_period
     settings.heartbeat_timeout = args.heartbeat_timeout
     settings.log_level = args.log_level
+    if args.send is not None:
+        destination, text = args.send
+        settings.send = (destination.upper(), text)
+        settings.send_every = args.every
     return settings
 
 
 parser = arg_parser()
 args = parser.parse_args()
+if args.every is not None and (args.send is None or args.every <= 0):
+    parser.error("--every needs --send and a positive number of seconds")
 diplomacy.node.main(args_to_settings(args))

@@ -12,3 +12,5 @@ class Settings:
     log_level: str = "INFO"
     heartbeat_period: float = 1.0   # heartbeat rate
     heartbeat_timeout: float = 3.0  # seconds without a heartbeat before considering a neighbour dead
+    send: tuple[str, str] | None = None  # (destination, text) of a message to send
+    send_every: float | None = None      # seconds between two sends, None = send it once

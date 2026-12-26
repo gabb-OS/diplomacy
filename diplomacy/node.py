@@ -45,6 +45,7 @@ RECONNECT_INITIAL_DELAY = 0.5  # first back-off delay when a neighbour is unreac
 RECONNECT_MAX_DELAY = 2.0      # back-off cap: a restarted neighbour is back in our routes within this time
 ROUTE_REFRESH = 5.0            # seconds after which an unchanged vector is sent again
 INITIAL_TTL = INFINITY         # borders a message may cross: every valid route is shorter than this
+ROUTE_POLLING = 0.1            # seconds between two checks, while waiting for the first route to a country
 ROUTES_SETTLED = 0.5           # seconds without changes after which our routes are logged
 
 
@@ -341,6 +342,23 @@ class CountryNode:
         return await self.__forward(Data(sender=self.id, src=self.id, dst=destination, payload=payload,
                                          ttl=INITIAL_TTL, path=(self.id,)))
 
+    def start_sending(self, destination: str, payload: str, every: float | None = None) -> None:
+        """Sends a text as soon as there is a route to the destination, then again every `every` seconds."""
+        self.topology.country(destination)  # raises an error if it does not exist: we would wait forever
+        self.__spawn(self.__keep_sending(destination, payload, every), name=f"{self.id}-sending")
+
+    async def __keep_sending(self, destination: str, payload: str, every: float | None) -> None:
+        self.log.info("Waiting for a route to %s", destination)
+        while self.routing.next_hop(destination) is None:
+            await asyncio.sleep(ROUTE_POLLING)
+        while True:
+            next_hop = self.routing.next_hop(destination)
+            if await self.send_data(destination, payload):
+                self.log.info("Message to %s handed to %s: %s", destination, next_hop, payload)
+            if every is None:
+                break
+            await asyncio.sleep(every)
+
     async def __on_data(self, message: Data) -> None:
         # messages are immutable: at every hop we build a new one
         message = replace(message, sender=self.id, ttl=message.ttl - 1, path=(*message.path, self.id))
@@ -374,7 +392,13 @@ def main(settings: Settings) -> None:
     node = CountryNode(settings.country, Topology.load(settings.topology), host=settings.host,
                        heartbeat_period=settings.heartbeat_period,
                        heartbeat_timeout=settings.heartbeat_timeout)
+
+    async def run() -> None:
+        if settings.send is not None:
+            node.start_sending(*settings.send, every=settings.send_every)
+        await node.run()
+
     try:
-        asyncio.run(node.run())
+        asyncio.run(run())
     except KeyboardInterrupt:
         pass

@@ -412,18 +412,37 @@ class TestForwarding(NodeTestCase):
         self.assertIn("could not hand it to BB", logs.output[0])
 
 
-@unittest.skipUnless(hasattr(signal, "SIGSTOP"), "needs POSIX signals to freeze a process")
-class TestFrozenProcess(unittest.IsolatedAsyncioTestCase):
-    """The Ctrl+Z scenario, for real: BB runs as a separate OS process and gets frozen with SIGSTOP.
-    A frozen process keeps its sockets open (its kernel still answers for it), so no 'close' ever
-    reaches AA: only the missing heartbeats can reveal it."""
+    async def test_start_sending_waits_for_a_route_then_sends_once(self):
+        topology = line_topology(20401)
+        aa = self.start(CountryNode("AA", topology))
+        aa.start_sending("CC", "hello")  # nobody else is up yet
+        _, cc = (self.start(CountryNode(c, topology)) for c in ("BB", "CC"))
+        await wait_until(lambda: cc.inbox)
+        self.assertTrue(await holds_for(lambda: len(cc.inbox) == 1, duration=0.5))
+
+    async def test_start_sending_can_repeat(self):
+        topology = line_topology(20501)
+        aa, _, cc = (self.start(CountryNode(c, topology)) for c in ("AA", "BB", "CC"))
+        aa.start_sending("CC", "hello", every=0.1)
+        await wait_until(lambda: len(cc.inbox) >= 3)
+
+    async def test_start_sending_refuses_an_unknown_country(self):
+        aa = self.start(CountryNode("AA", line_topology(20601)))
+        with self.assertRaises(ValueError):
+            aa.start_sending("ZZ", "hello")
+
+
+class ProcessTestCase(unittest.IsolatedAsyncioTestCase):
+    """AA runs in the event loop of the test, its neighbour BB as a separate OS process."""
+    base_port: int
 
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.topology_file = Path(directory.name) / "pair.json"
         self.topology_file.write_text(json.dumps({
-            "countries": {"AA": {"name": "Alpha", "port": 19001}, "BB": {"name": "Beta", "port": 19002}},
+            "countries": {"AA": {"name": "Alpha", "port": self.base_port},
+                          "BB": {"name": "Beta", "port": self.base_port + 1}},
             "borders": [["AA", "BB"]],
         }))
         self.aa = fast_node("AA", Topology.load(self.topology_file))
@@ -433,19 +452,39 @@ class TestFrozenProcess(unittest.IsolatedAsyncioTestCase):
         self.aa.stop()
         await self.aa_task
 
-    async def start_process(self, country_id: str) -> asyncio.subprocess.Process:
+    async def start_process(self, country_id: str, *options: str) -> asyncio.subprocess.Process:
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "diplomacy", country_id, "--topology", str(self.topology_file),
-            "--heartbeat-period", str(PERIOD), "--heartbeat-timeout", str(TIMEOUT),
+            "--heartbeat-period", str(PERIOD), "--heartbeat-timeout", str(TIMEOUT), *options,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
 
         async def kill():
             if process.returncode is None:
-                process.send_signal(signal.SIGCONT)  # a stopped process would not handle SIGTERM
-                process.terminate()
+                process.kill()  # unlike SIGTERM, it also works on a frozen process
                 await process.wait()
         self.addAsyncCleanup(kill)
         return process
+
+
+class TestCommandLine(ProcessTestCase):
+    base_port = 20701
+
+    async def test_send_option(self):
+        await self.start_process("BB", "--send", "aa", "hello from BB")
+        await wait_until(lambda: self.aa.inbox, timeout=10)
+        self.assertEqual((self.aa.inbox[0].src, self.aa.inbox[0].payload), ("BB", "hello from BB"))
+
+    async def test_every_option_is_refused_without_send(self):
+        process = await self.start_process("BB", "--every", "2")
+        self.assertEqual(await asyncio.wait_for(process.wait(), timeout=10), 2)  # 2 = wrong usage
+
+
+@unittest.skipUnless(hasattr(signal, "SIGSTOP"), "needs POSIX signals to freeze a process")
+class TestFrozenProcess(ProcessTestCase):
+    """The Ctrl+Z scenario, for real: BB gets frozen with SIGSTOP.
+    A frozen process keeps its sockets open (its kernel still answers for it), so no 'close' ever
+    reaches AA: only the missing heartbeats can reveal it."""
+    base_port = 19001
 
     async def test_frozen_neighbour_is_suspected_and_comes_back(self):
         bb = await self.start_process("BB")
