@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs the project checks before a merge commit is created on `development`.
+# git calls this hook from `git merge`, after the files are merged and before the merge commit:
+# the checks therefore run on exactly the code that `development` is about to contain.
+# If a check fails, the merge stops: fix the code and `git commit`, or undo it with `git merge --abort`.
+# Enabled by `poetry run poe install-hooks` (once per clone). Bypass in an emergency: `--no-verify`.
+
+branch=$(git symbolic-ref --quiet --short HEAD)
+[ "$branch" = "development" ] || exit 0
+
+echo "[hook] Merging into development: running compile, mypy and tests on the merged code..."
+if poetry run poe compile >/dev/null && poetry run poe mypy && poetry run poe test; then
+    echo "[hook] All checks passed."
+else
+    echo "[hook] Checks FAILED: the merge was NOT committed."
+    echo "[hook] Fix the problem and run 'git commit', or cancel with 'git merge --abort'."
+    exit 1
+fi

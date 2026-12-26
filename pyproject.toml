@@ -25,6 +25,7 @@ coverage-html = "coverage html"
 mypy = "mypy diplomacy tests"
 compile = "python -m compileall diplomacy tests"
 launch = "python -m diplomacy.launcher"
+install-hooks = { shell = "git config core.hooksPath .githooks && git config branch.development.mergeOptions --no-ff", help = "Enable the git hooks in .githooks/ (checks before merging into development)" }
 
 [build-system]
 requires = ["poetry-core"]

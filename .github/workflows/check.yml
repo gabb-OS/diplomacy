@@ -1,0 +1,57 @@
+# Continuous Integration: GitHub starts a fresh virtual machine, installs the project
+# from scratch and runs the same checks we run locally (compile, mypy, tests with coverage).
+#
+# Branching model:  feature/* --(local merge, push)--> development --(pull request)--> main
+#   - push to development: checks every feature merged into it
+#   - pull request into main: checks what is about to be released; merge only when green
+#   - push to main: checks the merge commit itself (keeps the README badge truthful)
+name: CI
+
+on:
+  push:
+    branches: [development, main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:  # allows running it by hand from the "Actions" tab
+
+# A newer push to the same branch cancels the run still in progress for it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15  # a hung test (e.g. a socket waiting forever) must not run for hours
+    strategy:
+      fail-fast: false  # if one combination fails, still let the others finish
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.14"]  # the minimum we declare, and the latest stable
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Poetry (pinned version)
+        run: pip install -r requirements.txt
+
+      - name: Install the project and the dev tools
+        run: poetry install
+
+      - name: Byte-compile
+        run: poetry run poe compile
+
+      - name: Static type check
+        run: poetry run poe mypy
+
+      - name: Tests with coverage
+        run: poetry run poe coverage
+
+      - name: Coverage report
+        run: poetry run poe coverage-report

@@ -59,12 +59,16 @@ class Connection:
     - 'message': when a message is received
     - 'close': when the connection is closed, by either side
     - 'error': when an error occurs while communicating
+      (including a TimeoutError, if no complete message arrives within `receive_timeout` seconds)
+
+    `receive_timeout=None` means waiting forever, like a socket without timeout.
     """
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                 callback: ConnectionCallback | None = None):
+                 callback: ConnectionCallback | None = None, receive_timeout: float | None = None):
         self.__reader = reader
         self.__writer = writer
+        self.receive_timeout = receive_timeout
         self.local_address = Address(*writer.get_extra_info("sockname")[:2])
         self.remote_address = Address(*writer.get_extra_info("peername")[:2])
         self.__notified_closed = False
@@ -104,7 +108,9 @@ class Connection:
     async def __handle_incoming_messages(self) -> None:
         try:
             while not self.closed:
-                payload = await tcp_receive(self.__reader)
+                # the timeout covers the whole message, so a peer that sends half a frame and then goes silent cannot block us forever
+                async with asyncio.timeout(self.receive_timeout):
+                    payload = await tcp_receive(self.__reader)
                 if payload is None:
                     break
                 message = payload.decode()
@@ -141,11 +147,15 @@ class Server:
     - 'connect': when a new connection is established (attach a callback to it to start receiving)
     - 'stop': when the server stops listening
     - 'error': when an error occurs while handling a connection
+
+    Every accepted connection gets the server's `receive_timeout`.
     """
 
-    def __init__(self, port: int, callback: ServerCallback | None = None, host: str = "0.0.0.0"):
+    def __init__(self, port: int, callback: ServerCallback | None = None, host: str = "0.0.0.0",
+                 receive_timeout: float | None = None):
         self.__address = Address(host, port)
         self.__callback = callback
+        self.__receive_timeout = receive_timeout
         self.__server: asyncio.Server | None = None
 
     @property
@@ -166,7 +176,7 @@ class Server:
     async def __handle_incoming_connection(self, reader: asyncio.StreamReader,
                                            writer: asyncio.StreamWriter) -> None:
         try:
-            connection = Connection(reader, writer)
+            connection = Connection(reader, writer, receive_timeout=self.__receive_timeout)
             await self.on_event("connect", connection, connection.remote_address)
         except Exception as e:
             writer.close()
