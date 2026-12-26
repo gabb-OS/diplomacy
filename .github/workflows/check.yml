@@ -2,14 +2,14 @@
 # from scratch and runs the same checks we run locally (compile, mypy, tests with coverage).
 #
 # Branching model:  feature/* --(local merge, push)--> development --(pull request)--> main
-#   - push to development: checks every feature merged into it
+#   - merge into development: no CI, the git hooks in .githooks/ run the checks locally
 #   - pull request into main: checks what is about to be released; merge only when green
 #   - push to main: checks the merge commit itself (keeps the README badge truthful)
 name: CI
 
 on:
   push:
-    branches: [development, main]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:  # allows running it by hand from the "Actions" tab
