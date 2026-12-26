@@ -119,5 +119,6 @@ and `development` reaches `main` through a pull request.
 feature/<step> --merge--> development --pull request--> main
 ```
 
-Every push to `development` or `main` and every pull request into `main` runs the same checks on
-GitHub Actions (`.github/workflows/check.yml`), on Python 3.11 and 3.14.
+Compile, mypy and tests run at each of the two gates: locally before a merge into `development` (git hooks, enabled by
+`poe install-hooks`), and on GitHub Actions for every pull request into `main` (`.github/workflows/check.yml`, on
+Python 3.11 and 3.14). They run once more on `main` after the merge, which keeps the badge above up to date.
