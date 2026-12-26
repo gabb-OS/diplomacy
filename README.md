@@ -66,6 +66,10 @@ poetry run poe launch             # the whole map, one process per country (Ctrl
   neighbour from which nothing arrives for a whole timeout is *suspected*: its link is closed, it leaves the
   country's relations, and the border is torn down and redialled until the neighbour greets again. This
   detects neighbours that are frozen or cut off, which never close their connection.
+- **Step 3, multi-hop routing.** Countries tell their neighbours which countries they can reach and in how many
+  hops (distance-vector), so a message can travel between any two countries, handed over from neighbour to
+  neighbour. When a country fails, the others find another way around it, or learn that there is none.
+  Delivery is best effort: a message that cannot go on is dropped and logged, and its source is not told.
 
 Failure detector settings (the defaults are shown; the launcher forwards them to every country):
 
@@ -74,7 +78,9 @@ poetry run python -m diplomacy FR --heartbeat-period 1 --heartbeat-timeout 3
 poetry run poe launch --heartbeat-period 1 --heartbeat-timeout 3
 ```
 
-Try it with two terminals:
+### Try it: a frozen neighbour
+
+With two terminals:
 
 ```bash
 poetry run python -m diplomacy PT   # terminal 1
@@ -83,6 +89,26 @@ poetry run python -m diplomacy ES   # terminal 2, then press Ctrl+Z to freeze Sp
 
 Within 3 seconds Portugal logs `ES has been silent for 3.0s, suspecting it` and `Lost contact with ES`.
 Type `fg` in terminal 2 to resume Spain: the two countries greet each other again.
+
+### Try it: a message across Europe
+
+`--send COUNTRY TEXT` sends a text to any country as soon as there is a route to it; `--every SECONDS` repeats it.
+
+```bash
+# terminal 1: everybody but Portugal
+poetry run poe launch --only AT BE CH DE ES FR IT LU NL
+# terminal 2: Portugal writes to Austria every 2 seconds
+poetry run python -m diplomacy PT --every 2 --send AT "ciao"
+```
+
+Austria (terminal 1) logs each message with the path it followed:
+`Message from PT: ciao (path: PT > ES > FR > CH > AT)`. Then, from a third terminal:
+
+| Command | What happens |
+|---|---|
+| `pkill -f "diplomacy CH"` | Switzerland crashes: the next messages go through Germany, `PT > ES > FR > DE > AT` |
+| `pkill -f "diplomacy ES"` | Spain crashes: `No country is reachable: Portugal is isolated`, and its messages are dropped |
+| `poetry run python -m diplomacy ES` | Spain is back: within about 2 seconds Portugal reaches the others again |
 
 ## Branching
 
