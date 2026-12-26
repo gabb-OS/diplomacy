@@ -14,6 +14,11 @@ Failure detection (heartbeat + timeout):
   sends nothing for that long is suspected, i.e. its link is closed and it leaves `relations`;
 - losing a neighbour (suspected or crashed) tears down the whole border: our outgoing link
   to it is closed too and redialled, so the border is rebuilt when the neighbour is back
+
+Routing (distance-vector, the logic is in routing.py):
+- a border is *open* when both its links are up: only then the neighbour is used in our routes;
+- whenever our routes change we send our whole vector to every neighbour with an open border;
+- we send it again `route_refresh` seconds after the last time we SENT it, even if nothing changed.
 """
 
 from __future__ import annotations
@@ -23,25 +28,30 @@ from collections.abc import Coroutine
 
 from diplomacy import Settings
 from diplomacy.log import logger, setup_logging
-from diplomacy.messages import Heartbeat, Hello, Message
+from diplomacy.messages import Heartbeat, Hello, Message, RouteVector
 from diplomacy.model import Topology
 from diplomacy.remote import Address
 from diplomacy.remote.presentation import deserialize, serialize
 from diplomacy.remote.tcp import Client, Connection, Server
+from diplomacy.routing import RoutingTable
 
 CONNECT_TIMEOUT = 2.0          # seconds to wait for a single connection attempt
 RECONNECT_INITIAL_DELAY = 0.5  # first back-off delay when a neighbour is unreachable
-RECONNECT_MAX_DELAY = 5.0      # back-off cap
+RECONNECT_MAX_DELAY = 2.0      # back-off cap: a restarted neighbour is back in our routes within this time
+ROUTE_REFRESH = 5.0            # seconds after which an unchanged vector is sent again
+ROUTES_SETTLED = 0.5           # seconds without changes after which our routes are logged
 
 
 class CountryNode:
     def __init__(self, country_id: str, topology: Topology, host: str = "127.0.0.1",
                  heartbeat_period: float = Settings.heartbeat_period,
-                 heartbeat_timeout: float = Settings.heartbeat_timeout):
+                 heartbeat_timeout: float = Settings.heartbeat_timeout,
+                 route_refresh: float = ROUTE_REFRESH):
         if heartbeat_period <= 0 or heartbeat_timeout <= heartbeat_period:
             raise ValueError("Heartbeat timeout must be longer than the (positive) heartbeat period")
         self.heartbeat_period = heartbeat_period
         self.heartbeat_timeout = heartbeat_timeout
+        self.route_refresh = route_refresh
         self.topology = topology
         self.country = topology.country(country_id)
         self.neighbours = topology.neighbours(country_id)
@@ -49,6 +59,9 @@ class CountryNode:
 
         # Local view of the world ie neighbours that greeted us and have not been silent since
         self.relations: set[str] = set()
+        self.routing = RoutingTable(country_id)
+        self.__must_advertise = asyncio.Event()  # set when the neighbours have to be told our vector
+        self.__routes_report: asyncio.Task | None = None
 
         # a link on which nothing arrives for heartbeat_timeout seconds is closed by the transport
         self.server = Server(self.country.port, callback=self.__on_server_event, host=host,
@@ -76,6 +89,7 @@ class CountryNode:
             for neighbour in self.neighbours:
                 self.__spawn(self.__connect_to(neighbour), name=f"{self.id}->{neighbour}")
             self.__spawn(self.__send_heartbeats(), name=f"{self.id}-heartbeats")
+            self.__spawn(self.__advertise_routes(), name=f"{self.id}-routes")
             await self.__stop_requested.wait()
         finally:
             await self.__shutdown()
@@ -124,6 +138,7 @@ class CountryNode:
                 delay = min(delay * 2, RECONNECT_MAX_DELAY)
         self.__outgoing[neighbour] = client
         await self.send(neighbour, Hello(sender=self.id, name=self.country.name))
+        self.__update_border(neighbour)
 
     async def send(self, neighbour: str, message: Message) -> None:
         """Sends a message to an adjacent country."""
@@ -136,14 +151,15 @@ class CountryNode:
         while True:
             await asyncio.sleep(self.heartbeat_period)
             # in parallel: a neighbour that does not drain its socket must not delay the others
-            await asyncio.gather(*(self.__send_heartbeat(n) for n in list(self.__outgoing)))
+            await asyncio.gather(*(self.__try_send(n, Heartbeat(sender=self.id)) for n in list(self.__outgoing)))
 
-    async def __send_heartbeat(self, neighbour: str) -> None:
+    async def __try_send(self, neighbour: str, message: Message) -> None:
+        """Best effort: a neighbour that does not read can block us for one heartbeat period at most."""
         try:
             async with asyncio.timeout(self.heartbeat_period):
-                await self.send(neighbour, Heartbeat(sender=self.id))
+                await self.send(neighbour, message)
         except OSError as e:  # link closed meanwhile, or not drained in time (TimeoutError)
-            self.log.debug("Heartbeat to %s not sent: %r", neighbour, e)
+            self.log.debug("%s to %s not sent: %r", type(message).__name__, neighbour, e)
 
     async def __on_outgoing_event(self, event: str, payload: str | None,
                                   connection: Connection, error: Exception | None) -> None:
@@ -153,6 +169,7 @@ class CountryNode:
                 if neighbour is not None:
                     del self.__outgoing[neighbour]
                     if not self.__closing:
+                        self.__update_border(neighbour)
                         self.log.debug("Link to %s closed, trying to re-establish it", neighbour)
                         self.__spawn(self.__connect_to(neighbour), name=f"{self.id}->{neighbour}")
             case "error":
@@ -189,6 +206,7 @@ class CountryNode:
                     self.relations.discard(peer)
                     if not self.__closing:  # don't report links we are closing ourselves
                         self.log.warning("Lost contact with %s", peer)
+                        self.__update_border(peer)
                         await self.__tear_down_border(peer)
             case "error":
                 who = self.__incoming.get(connection) or connection.remote_address
@@ -244,6 +262,8 @@ class CountryNode:
                 await self.__on_hello(message)
             case Heartbeat():
                 pass  # its arrival has already restarted the link's receive timeout
+            case RouteVector():
+                self.__on_routes(self.routing.update(message.sender, message.costs))
             case _:
                 self.log.warning("No handler for %s", type(message).__name__)
 
@@ -253,6 +273,52 @@ class CountryNode:
         self.relations.add(message.sender)
         self.log.info("Diplomatic relations established with %s (%d/%d neighbours)",
                       message.name, len(self.relations), len(self.neighbours))
+        self.__update_border(message.sender)
+        self.__must_advertise.set()  # who greets us knows nothing of our routes
+
+    # ROUTING -------------------------------------------------------------------
+
+    def __update_border(self, neighbour: str) -> None:
+        """To be called whenever one of the two links of a border goes up or down. The border is open, and
+        the neighbour usable as a next hop, only if the communication is two-sided and the neighbour is in our relations"""
+        if neighbour in self.relations and neighbour in self.__outgoing:
+            self.__on_routes(self.routing.neighbour_up(neighbour))
+        else:
+            self.__on_routes(self.routing.neighbour_down(neighbour))
+
+    def __on_routes(self, changed: bool) -> None:
+        if not changed:
+            return
+        self.__must_advertise.set()
+        self.log.debug("Routes changed: %s", self.routing.routes)
+        if self.__routes_report is not None:
+            self.__routes_report.cancel()  # still changing: start waiting again
+        self.__routes_report = self.__spawn(self.__report_routes(), name=f"{self.id}-routes-report")
+
+    async def __report_routes(self) -> None:
+        """Logs our routes once they stop changing: after a crash the count-to-infinity
+        changes them tens of times within a few milliseconds."""
+        await asyncio.sleep(ROUTES_SETTLED)
+        routes = self.routing.routes
+        if not routes:
+            self.log.warning("No country is reachable: %s is isolated", self.country.name)
+            return
+        self.log.info("%d countries reachable: %s", len(routes), ", ".join(
+            f"{destination} via {route.next_hop} ({route.cost})" for destination, route in sorted(routes.items())))
+
+    async def __advertise_routes(self) -> None:
+        """The only task that sends vectors: changes that happen close together become a single vector."""
+        while True:
+            try:
+                async with asyncio.timeout(self.route_refresh):  # restarts after each time we send
+                    await self.__must_advertise.wait()
+            except TimeoutError:
+                pass  # nothing changed for a while: auto refresh 
+            self.__must_advertise.clear()
+            open_borders = [n for n in self.__outgoing if n in self.relations]
+            await asyncio.gather(*(
+                self.__try_send(n, RouteVector(sender=self.id, costs=self.routing.vector_for(n)))
+                for n in open_borders))
 
 
 def main(settings: Settings) -> None:
